@@ -1,8 +1,11 @@
 package config
 
-// ECU describes the single ECU simulated on the CAN bus.
+import "gopkg.in/yaml.v3"
+
+// ECU describes an ECU simulated on the CAN bus.
 type ECU struct {
 	Name        string    `yaml:"name"`
+	CAN         yaml.Node `yaml:"can"`           // `ecus` only: CAN settings applied on top of the top-level can block
 	S3TimeoutMs int       `yaml:"s3_timeout_ms"` // non-default session timeout; defaults to 5000
 	Services    Services  `yaml:"services"`
 	DIDs        []DID     `yaml:"dids"`

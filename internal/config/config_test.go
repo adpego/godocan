@@ -137,3 +137,95 @@ func TestLoadResolvesMemoryPaths(t *testing.T) {
 		t.Errorf("absolute paths must be kept, got %q", cfg.ECU.Memory.OutputFile)
 	}
 }
+
+func TestECUListSingle(t *testing.T) {
+	cfg, err := Parse([]byte("can:\n  request_id: 0x7E0\n  padding: 0xAA\necu:\n  name: engine\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, err := cfg.ECUList()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 1 || list[0].ECU.Name != "engine" || list[0].CAN.RequestID != 0x7E0 || *list[0].CAN.Padding != 0xAA {
+		t.Errorf("got %+v", list)
+	}
+	*list[0].CAN.Padding = 0x00
+	if *cfg.CAN.Padding != 0xAA {
+		t.Error("the returned CAN settings must not share pointers with the configuration")
+	}
+}
+
+func TestECUListInheritsTopLevelCAN(t *testing.T) {
+	cfg, err := Parse([]byte(`
+can:
+  interface: vcan0
+  functional_id: 0x7DF
+  padding: 0xCC
+  block_size: 8
+  st_min: 2
+ecus:
+  - name: engine
+    can: {request_id: 0x7E0, response_id: 0x7E8, periodic_response_id: 0x6E8}
+  - name: gearbox
+    can: {request_id: 0x7E1, response_id: 0x7E9, padding: 0x55, block_size: 0}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, err := cfg.ECUList()
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, gearbox := list[0].CAN, list[1].CAN
+	if engine.Interface != "vcan0" || *engine.FunctionalID != 0x7DF || engine.RequestID != 0x7E0 ||
+		engine.ResponseID != 0x7E8 || *engine.PeriodicID != 0x6E8 || *engine.Padding != 0xCC ||
+		engine.BlockSize != 8 || engine.STmin != 2 {
+		t.Errorf("engine: %+v", engine)
+	}
+	if gearbox.RequestID != 0x7E1 || gearbox.ResponseID != 0x7E9 || gearbox.PeriodicID != nil ||
+		*gearbox.Padding != 0x55 || gearbox.BlockSize != 0 || gearbox.STmin != 2 {
+		t.Errorf("gearbox: %+v", gearbox)
+	}
+	if *cfg.CAN.Padding != 0xCC || cfg.CAN.BlockSize != 8 {
+		t.Errorf("the top-level block must not change: %+v", cfg.CAN)
+	}
+}
+
+func TestECUListErrors(t *testing.T) {
+	for name, doc := range map[string]string{
+		"both":              "ecu: {name: a}\necus: [{name: b}]",
+		"ecu with can":      "ecu: {name: a, can: {request_id: 0x7E1}}",
+		"own interface":     "ecus: [{name: a, can: {interface: can1}}]",
+		"own extended_ids":  "ecus: [{name: a, can: {extended_ids: true}}]",
+		"own functional_id": "can: {functional_id: 0x7DF}\necus: [{name: a, can: {functional_id: 0x7DE}}]",
+		"own addressing":    "ecus: [{name: a, can: {addressing: extended}}]",
+		"bad can block":     "ecus: [{name: a, can: {request_id: [1]}}]",
+	} {
+		cfg, err := Parse([]byte(doc))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if _, err := cfg.ECUList(); err == nil {
+			t.Errorf("%s: expected error", name)
+		}
+	}
+}
+
+func TestLoadResolvesPathsOfEveryECU(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	content := "ecus:\n  - memory: {file: a.s19}\n  - memory: {file: b.s19}\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, name := range []string{"a.s19", "b.s19"} {
+		if got := cfg.ECUs[i].Memory.File; got != filepath.Join(dir, name) {
+			t.Errorf("ecus[%d]: %q", i, got)
+		}
+	}
+}

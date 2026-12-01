@@ -30,6 +30,19 @@ can:
 #     sessions: [0x03]          # allowed active sessions (empty = any)
 #     security_levels: [0x01]   # one of these levels must be unlocked (empty = none)
 #     nrc: 0x22                 # always answer with this NRC
+# One ECU with the can block above. To simulate several ECUs on the same
+# bus in one process, replace `ecu:` with an `ecus:` list; every entry is a
+# complete ECU like the one below plus its own can block (identifiers and
+# ISO-TP parameters) applied on top of the top-level one. Functional requests
+# reach every ECU:
+#   ecus:
+#     - name: "Engine ECU"
+#       can: {request_id: 0x7E0, response_id: 0x7E8}
+#       services: {tester_present: {}}
+#     - name: "Gearbox ECU"
+#       can: {request_id: 0x7E1, response_id: 0x7E9}
+#       services: {tester_present: {}}
+
 ecu:
   name: "Engine ECU"
   s3_timeout_ms: 5000

@@ -34,26 +34,18 @@ func main() {
 	}
 	applyCANDefaults(&cfg.CAN)
 
-	ecu, err := services.New(cfg.ECU)
+	nodes, err := buildNodes(cfg)
 	if err != nil {
-		log.Fatalf("invalid ECU config: %v", err)
-	}
-	srvCfg, err := buildServerConfig(cfg.CAN)
-	if err != nil {
-		log.Fatalf("invalid CAN config: %v", err)
+		log.Fatalf("invalid config: %v", err)
 	}
 
 	c := cfg.CAN
-	filters := []can.Filter{{ID: c.RequestID, Extended: c.ExtendedIDs}}
-	if c.FunctionalID != nil {
-		filters = append(filters, can.Filter{ID: *c.FunctionalID, Extended: c.ExtendedIDs})
-	}
 	// FD frames are always received; sending them needs fd: true.
-	bus, err := can.Open(c.Interface, true, filters...)
+	bus, err := can.Open(c.Interface, true, filters(nodes)...)
 	if err != nil {
 		log.Fatal(err)
 	}
-	srv, err := server.New(srvCfg, bus, ecu)
+	srv, err := server.NewMulti(bus, nodes...)
 	if err != nil {
 		log.Fatalf("invalid CAN config: %v", err)
 	}
@@ -65,11 +57,102 @@ func main() {
 		bus.Close()
 	}()
 
-	log.Printf("ECU %q on %s: requests 0x%X, responses 0x%X, functional %s", cfg.ECU.Name, c.Interface,
-		c.RequestID, c.ResponseID, functionalString(c))
+	for _, n := range nodes {
+		log.Printf("ECU %q on %s: requests %s, responses %s, functional %s", n.Name, c.Interface,
+			n.Config.Physical.Rx, n.Config.Physical.Tx, functionalString(c))
+	}
 	if err := srv.Serve(); err != nil {
 		log.Fatal(err)
 	}
+}
+
+// buildNodes creates the ECUs of the configuration with their CAN
+// addressing, checking that no two ECUs use the same addresses.
+func buildNodes(cfg *config.Config) ([]server.Node, error) {
+	list, err := cfg.ECUList()
+	if err != nil {
+		return nil, err
+	}
+	var nodes []server.Node
+	used := map[isotpKey]string{} // address -> "ECU (role)"
+	claim := func(a isotp.Address, owner string) error {
+		k := keyOf(a)
+		if other, ok := used[k]; ok {
+			return fmt.Errorf("%s uses %s, already used by %s", owner, a, other)
+		}
+		used[k] = owner
+		return nil
+	}
+	for i, e := range list {
+		name := e.ECU.Name
+		if name == "" {
+			name = fmt.Sprintf("ecus[%d]", i)
+		}
+		ecu, err := services.New(e.ECU)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", name, err)
+		}
+		sc, err := buildServerConfig(e.CAN)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", name, err)
+		}
+		if err := claim(sc.Physical.Rx, name+" (request_id)"); err != nil {
+			return nil, err
+		}
+		if err := claim(sc.Physical.Tx, name+" (response_id)"); err != nil {
+			return nil, err
+		}
+		if sc.PeriodicID != nil {
+			if err := claim(isotp.Address{ID: *sc.PeriodicID, Extended: e.CAN.ExtendedIDs}, name+" (periodic_response_id)"); err != nil {
+				return nil, err
+			}
+		}
+		nodes = append(nodes, server.Node{Name: name, Config: sc, ECU: ecu})
+	}
+	// The functional address is shared, but no ECU may use it physically.
+	if f := nodes[0].Config.Functional; f != nil {
+		if owner, ok := used[keyOf(*f)]; ok {
+			return nil, fmt.Errorf("functional address %s is used by %s", *f, owner)
+		}
+	}
+	return nodes, nil
+}
+
+// isotpKey identifies an address on the bus. With extended addressing,
+// several ECUs share an identifier with different address bytes.
+type isotpKey struct {
+	id       uint32
+	extended bool
+	extAddr  int // -1 = normal addressing
+}
+
+func keyOf(a isotp.Address) isotpKey {
+	k := isotpKey{id: a.ID, extended: a.Extended, extAddr: -1}
+	if a.ExtAddr != nil {
+		k.extAddr = int(*a.ExtAddr)
+	}
+	return k
+}
+
+// filters returns the receive filters of the bus: every request identifier
+// and the functional identifier.
+func filters(nodes []server.Node) []can.Filter {
+	var out []can.Filter
+	seen := map[isotpKey]bool{}
+	add := func(a isotp.Address) {
+		k := isotpKey{id: a.ID, extended: a.Extended}
+		if !seen[k] {
+			seen[k] = true
+			out = append(out, can.Filter{ID: a.ID, Extended: a.Extended})
+		}
+	}
+	for _, n := range nodes {
+		add(n.Config.Physical.Rx)
+		if n.Config.Functional != nil {
+			add(*n.Config.Functional)
+		}
+	}
+	return out
 }
 
 func functionalString(c config.CANConfig) string {

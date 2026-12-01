@@ -1,8 +1,11 @@
 package config
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 
 	"gopkg.in/yaml.v3"
 )
@@ -44,8 +47,72 @@ type CANConfig struct {
 }
 
 type Config struct {
-	CAN CANConfig `yaml:"can"`
-	ECU ECU       `yaml:"ecu"`
+	CAN  CANConfig `yaml:"can"`  // the bus, and the CAN settings of the ECUs
+	ECU  ECU       `yaml:"ecu"`  // a single ECU
+	ECUs []ECU     `yaml:"ecus"` // several ECUs on the same bus, each with its own can block
+}
+
+// BusECU is an ECU with its effective CAN settings.
+type BusECU struct {
+	ECU ECU
+	CAN CANConfig
+}
+
+// ECUList returns the ECUs on the bus with their CAN settings: the single
+// `ecu` with the top-level can block, or every `ecus` entry with its own can
+// block applied on top of the top-level one. The bus settings (interface,
+// extended_ids, addressing, functional_id, functional_address) can only be
+// set in the top-level block.
+func (c *Config) ECUList() ([]BusECU, error) {
+	if len(c.ECUs) == 0 {
+		if !c.ECU.CAN.IsZero() {
+			return nil, errors.New("ecu: set the CAN settings in the top-level can block")
+		}
+		return []BusECU{{ECU: c.ECU, CAN: c.CAN.clone()}}, nil
+	}
+	if !reflect.ValueOf(c.ECU).IsZero() {
+		return nil, errors.New("use either ecu or ecus, not both")
+	}
+	out := make([]BusECU, 0, len(c.ECUs))
+	for i, e := range c.ECUs {
+		can := c.CAN.clone()
+		if !e.CAN.IsZero() {
+			if err := e.CAN.Decode(&can); err != nil {
+				return nil, fmt.Errorf("ecus[%d] (%s): can: %w", i, e.Name, err)
+			}
+		}
+		if !reflect.DeepEqual(can.bus(), c.CAN.bus()) {
+			return nil, fmt.Errorf("ecus[%d] (%s): interface, extended_ids, addressing, functional_id and "+
+				"functional_address are bus settings: set them in the top-level can block", i, e.Name)
+		}
+		out = append(out, BusECU{ECU: e, CAN: can})
+	}
+	return out, nil
+}
+
+// clone returns a copy of c that shares no pointers with it.
+func (c CANConfig) clone() CANConfig {
+	c.FunctionalID = clonePtr(c.FunctionalID)
+	c.FunctionalAddress = clonePtr(c.FunctionalAddress)
+	c.Padding = clonePtr(c.Padding)
+	c.PeriodicID = clonePtr(c.PeriodicID)
+	return c
+}
+
+func clonePtr[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+// bus returns the settings shared by every ECU on the bus.
+func (c CANConfig) bus() CANConfig {
+	return CANConfig{
+		Interface: c.Interface, ExtendedIDs: c.ExtendedIDs, Addressing: c.Addressing,
+		FunctionalID: c.FunctionalID, FunctionalAddress: c.FunctionalAddress,
+	}
 }
 
 func Load(path string) (*Config, error) {
@@ -59,20 +126,28 @@ func Load(path string) (*Config, error) {
 	}
 	// File paths in the configuration are relative to the configuration file.
 	dir := filepath.Dir(path)
-	if cfg.ECU.Memory != nil {
-		cfg.ECU.Memory.resolvePaths(dir)
+	cfg.ECU.resolvePaths(dir)
+	for i := range cfg.ECUs {
+		cfg.ECUs[i].resolvePaths(dir)
 	}
-	if ft := cfg.ECU.Services.RequestFileTransfer; ft != nil {
+	return cfg, nil
+}
+
+// resolvePaths makes the file paths of the ECU relative to dir.
+func (e *ECU) resolvePaths(dir string) {
+	if e.Memory != nil {
+		e.Memory.resolvePaths(dir)
+	}
+	if ft := e.Services.RequestFileTransfer; ft != nil {
 		resolve(dir, &ft.Root)
 	}
-	if a := cfg.ECU.Services.Authentication; a != nil {
+	if a := e.Services.Authentication; a != nil {
 		for i := range a.CACertificates {
 			resolve(dir, &a.CACertificates[i])
 		}
 		resolve(dir, &a.ServerCertificate)
 		resolve(dir, &a.ServerKey)
 	}
-	return cfg, nil
 }
 
 // Parse decodes a YAML configuration document.

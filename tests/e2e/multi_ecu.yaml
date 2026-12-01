@@ -1,0 +1,52 @@
+# Configuration of test_multi_ecu.py: three ECUs on the same bus. The
+# top-level can block holds the bus settings and the defaults of every ECU;
+# each ECU sets its own identifiers and may override ISO-TP parameters.
+can:
+  interface: vcan0
+  functional_id: 0x7DF
+  padding: 0xCC
+
+ecus:
+  - name: "Engine ECU"
+    can: {request_id: 0x7E0, response_id: 0x7E8}
+    services:
+      tester_present: {}
+      diagnostic_session_control: {}
+      read_data_by_identifier: {}
+      routine_control: {}
+    dids:
+      - {id: 0xF190, ascii: "WBA12345678901234"}
+      - {id: 0xF18C, ascii: "ENGINE-SERIAL-0001"}
+    routines:
+      - id: 0x0400
+        start: {response: {hex: "01"}}
+
+  - name: "Gearbox ECU"
+    can: {request_id: 0x7E1, response_id: 0x7E9, block_size: 2, st_min: 5}
+    services:
+      tester_present: {}
+      read_data_by_identifier: {}
+      write_data_by_identifier: {}
+      routine_control: {}
+    dids:
+      - {id: 0xF18C, ascii: "GEARBOX-SERIAL-0002"}
+      - id: 0x0101
+        ascii: "CODING"
+        variable_length: true
+        write: {}
+    routines:
+      - id: 0x0400
+        start: {response: {hex: "02"}}
+
+  - name: "ABS ECU"
+    can: {request_id: 0x7E2, response_id: 0x7EA}
+    services:
+      tester_present: {}
+      read_data_by_identifier: {}
+      routine_control:
+        response_pending: {count: 3, interval_ms: 100}   # slow ECU
+    dids:
+      - {id: 0xF18C, ascii: "ABS-SERIAL-0003"}
+    routines:
+      - id: 0x0400
+        start: {response: {hex: "03"}}

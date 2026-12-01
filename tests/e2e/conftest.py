@@ -68,11 +68,13 @@ def server_binary(tmp_path_factory):
 
 class ServerProcess:
     """Runs the server binary in a working directory with a copy of the e2e
-    configuration, optionally edited with text replacements."""
+    configuration (config_file, copied as config.yaml), optionally edited
+    with text replacements."""
 
-    def __init__(self, binary, workdir, replacements=None):
+    def __init__(self, binary, workdir, replacements=None, config_file="config.yaml"):
         for name in SERVER_FILES:
             shutil.copy(E2E_DIR / name, workdir / name)
+        shutil.copy(E2E_DIR / config_file, workdir / "config.yaml")
         shutil.copytree(E2E_DIR / "files", workdir / "files")
         shutil.copytree(E2E_DIR / "pki", workdir / "pki")
         config = workdir / "config.yaml"
@@ -114,8 +116,8 @@ def start_server(server_binary, tmp_path):
     """Factory starting a server with a customized configuration."""
     started = []
 
-    def start(replacements=None, wait=True):
-        srv = ServerProcess(server_binary, tmp_path, replacements)
+    def start(replacements=None, wait=True, config_file="config.yaml"):
+        srv = ServerProcess(server_binary, tmp_path, replacements, config_file)
         started.append(srv)
         if wait:
             srv.wait_ready()

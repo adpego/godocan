@@ -1,13 +1,15 @@
-// Package server connects a UDS ECU to a CAN bus through ISO-TP: physical
-// requests are received on one identifier (segmented messages allowed),
-// functional requests on another (single frames only), and every response
-// and unsolicited message is sent on the response identifier.
+// Package server connects one or several UDS ECUs to a CAN bus through
+// ISO-TP: each ECU receives physical requests on its own identifier
+// (segmented messages allowed) and functional requests on the shared
+// functional identifier (single frames only), and sends every response and
+// unsolicited message on its response identifier.
 package server
 
 import (
 	"errors"
 	"fmt"
 	"log"
+	"sync"
 	"time"
 
 	"github.com/adpego/godocan/internal/can"
@@ -36,8 +38,22 @@ type request struct {
 	functional bool
 }
 
-// Server serves UDS requests received on a CAN bus.
+// Node is an ECU on the bus with its CAN addressing.
+type Node struct {
+	Name   string // used in the log when there are several ECUs
+	Config Config
+	ECU    *uds.ECU
+}
+
+// Server serves UDS requests received on a CAN bus for one or several ECUs.
+// Every ECU processes its requests in its own goroutine, like real ECUs.
 type Server struct {
+	bus   can.Bus
+	nodes []*node
+}
+
+type node struct {
+	name     string // log prefix
 	cfg      Config
 	bus      can.Bus
 	ecu      *uds.ECU
@@ -46,43 +62,61 @@ type Server struct {
 	requests chan request
 }
 
-// New creates a server on bus.
+// New creates a server for a single ECU on bus.
 func New(cfg Config, bus can.Bus, ecu *uds.ECU) (*Server, error) {
-	s := &Server{cfg: cfg, bus: bus, ecu: ecu, requests: make(chan request, requestQueue)}
-	var err error
-	s.phys, err = isotp.NewLink(cfg.Physical, bus, func(m []byte) { s.enqueue(m, false) })
-	if err != nil {
-		return nil, err
+	return NewMulti(bus, Node{Config: cfg, ECU: ecu})
+}
+
+// NewMulti creates a server for several ECUs sharing bus. Their physical
+// addresses must differ (see Config); functional requests reach every ECU
+// whose Functional address matches.
+func NewMulti(bus can.Bus, nodes ...Node) (*Server, error) {
+	if len(nodes) == 0 {
+		return nil, errors.New("no ECU")
 	}
-	if cfg.Functional != nil {
-		fc := cfg.Physical
-		fc.Rx = *cfg.Functional
-		fc.SingleFrameOnly = true // functional requests are single frames (ISO 15765-2)
-		if s.fn, err = isotp.NewLink(fc, bus, func(m []byte) { s.enqueue(m, true) }); err != nil {
-			return nil, err
+	s := &Server{bus: bus}
+	for _, nd := range nodes {
+		n := &node{cfg: nd.Config, bus: bus, ecu: nd.ECU, requests: make(chan request, requestQueue)}
+		if len(nodes) > 1 {
+			n.name = nd.Name + ": "
 		}
+		var err error
+		n.phys, err = isotp.NewLink(n.cfg.Physical, bus, func(m []byte) { n.enqueue(m, false) })
+		if err != nil {
+			return nil, fmt.Errorf("%s%w", n.name, err)
+		}
+		if n.cfg.Functional != nil {
+			fc := n.cfg.Physical
+			fc.Rx = *n.cfg.Functional
+			fc.SingleFrameOnly = true // functional requests are single frames (ISO 15765-2)
+			if n.fn, err = isotp.NewLink(fc, bus, func(m []byte) { n.enqueue(m, true) }); err != nil {
+				return nil, fmt.Errorf("%s%w", n.name, err)
+			}
+		}
+		s.nodes = append(s.nodes, n)
 	}
 	return s, nil
 }
 
-func (s *Server) enqueue(data []byte, functional bool) {
+func (n *node) enqueue(data []byte, functional bool) {
 	select {
-	case s.requests <- request{data: data, functional: functional}:
+	case n.requests <- request{data: data, functional: functional}:
 	default:
-		log.Printf("request % X dropped: %d requests already waiting", data, requestQueue)
+		log.Printf("%srequest % X dropped: %d requests already waiting", n.name, data, requestQueue)
 	}
 }
 
 // Serve reads frames until the bus fails or is closed.
 func (s *Server) Serve() error {
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		s.process()
-	}()
+	var wg sync.WaitGroup
+	for _, n := range s.nodes {
+		wg.Go(n.process)
+	}
 	defer func() {
-		close(s.requests)
-		<-done
+		for _, n := range s.nodes {
+			close(n.requests)
+		}
+		wg.Wait()
 	}()
 	for {
 		f, err := s.bus.Read()
@@ -92,38 +126,40 @@ func (s *Server) Serve() error {
 			}
 			return fmt.Errorf("can read: %w", err)
 		}
-		switch {
-		case s.phys.Matches(f):
-			s.phys.HandleFrame(f)
-		case s.fn != nil && s.fn.Matches(f):
-			s.fn.HandleFrame(f)
+		for _, n := range s.nodes {
+			switch {
+			case n.phys.Matches(f):
+				n.phys.HandleFrame(f)
+			case n.fn != nil && n.fn.Matches(f):
+				n.fn.HandleFrame(f)
+			}
 		}
 	}
 }
 
 // process hands the requests to the ECU, one at a time, and sends the
 // responses.
-func (s *Server) process() {
-	cl := s.client()
-	for r := range s.requests {
+func (n *node) process() {
+	cl := n.client()
+	for r := range n.requests {
 		kind := "physical"
 		if r.functional {
 			kind = "functional"
 		}
-		log.Printf("Request (%s): % X", kind, r.data)
-		for _, m := range s.ecu.Process(cl, r.data, r.functional) {
+		log.Printf("%sRequest (%s): % X", n.name, kind, r.data)
+		for _, m := range n.ecu.Process(cl, r.data, r.functional) {
 			time.Sleep(m.Delay)
-			if err := s.phys.Send(m.Data); err != nil {
-				log.Printf("response % X: %v", m.Data, err)
+			if err := n.phys.Send(m.Data); err != nil {
+				log.Printf("%sresponse % X: %v", n.name, m.Data, err)
 				break
 			}
 		}
 	}
 }
 
-func (s *Server) client() uds.Client {
-	c := client{s: s}
-	if s.cfg.PeriodicID != nil {
+func (n *node) client() uds.Client {
+	c := client{n: n}
+	if n.cfg.PeriodicID != nil {
 		return periodicClient{c}
 	}
 	return c
@@ -131,9 +167,9 @@ func (s *Server) client() uds.Client {
 
 // client sends unsolicited messages (events, periodic data) to the tester.
 // CAN has no connection: the client never disconnects.
-type client struct{ s *Server }
+type client struct{ n *node }
 
-func (c client) Send(data []byte) error { return c.s.phys.Send(data) }
+func (c client) Send(data []byte) error { return c.n.phys.Send(data) }
 func (c client) Done() <-chan struct{}  { return nil }
 
 // periodicClient sends periodic data as single unsegmented frames (UUDT,
@@ -141,12 +177,12 @@ func (c client) Done() <-chan struct{}  { return nil }
 type periodicClient struct{ client }
 
 func (c periodicClient) SendPeriodic(data []byte) error {
-	link := c.s.phys
+	link := c.n.phys
 	if len(data) > link.MaxFrameData() {
-		log.Printf("periodic data % X does not fit in a frame: skipped", data)
+		log.Printf("%speriodic data % X does not fit in a frame: skipped", c.n.name, data)
 		return nil
 	}
 	f := link.Frame(data)
-	f.ID = *c.s.cfg.PeriodicID
-	return c.s.bus.Write(f)
+	f.ID = *c.n.cfg.PeriodicID
+	return c.n.bus.Write(f)
 }

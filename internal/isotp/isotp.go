@@ -57,6 +57,15 @@ type Address struct {
 	ExtAddr  *uint8 // extended addressing; nil = normal addressing
 }
 
+// String formats the address as "0x7E0" or, with extended addressing,
+// "0x6F1/0x10".
+func (a Address) String() string {
+	if a.ExtAddr != nil {
+		return fmt.Sprintf("0x%X/0x%02X", a.ID, *a.ExtAddr)
+	}
+	return fmt.Sprintf("0x%X", a.ID)
+}
+
 // Config configures a Link.
 type Config struct {
 	Tx, Rx Address

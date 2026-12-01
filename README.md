@@ -2,8 +2,8 @@
 
 A UDS (ISO 14229-1) ECU simulator in Go that talks over CAN: requests and
 responses travel as ISO 15765-2 (ISO-TP) messages on a Linux SocketCAN
-interface (real `can0` or virtual `vcan0`). It simulates a single, fully
-configurable ECU for automotive diagnostics testing.
+interface (real `can0` or virtual `vcan0`). It simulates one or several
+fully configurable ECUs on the same bus for automotive diagnostics testing.
 
 It is the CAN sibling of [godoip](../godoip) (same UDS core, services,
 configuration and tests, DoIP replaced by CAN/ISO-TP).
@@ -123,6 +123,7 @@ and [`udsoncan`](https://github.com/pylessard/python-udsoncan) (`tests/e2e`).
 | Extended addressing (address byte)                               | ✅ | ✅ | ✅ | |
 | Mixed addressing                                                 | ❌ |    |    | |
 | Periodic data as UUDT single frames on its own ID (ISO 15765-3)  | ✅ | ✅ | ✅ | `periodic_response_id` |
+| Several ECUs on one bus, in one process                          | ✅ | ✅ | ✅ | `ecus` list; own IDs / addresses and ISO-TP parameters, shared functional ID, ECUs answer in parallel |
 
 ## Configuration overview
 
@@ -135,6 +136,26 @@ See [`config.yaml`](config.yaml) for a complete, commented example.
   `tx_dl`), `padding`, our flow control (`block_size`, `st_min`),
   `max_message_size`, timeouts (`n_bs_ms`, `n_cr_ms`, `wft_max`) and
   `periodic_response_id` for UUDT periodic data.
+- `ecu` or `ecus`: a single ECU, or a list of ECUs on the same bus served by
+  one process. Every `ecus` entry is a full ECU (services, DIDs, DTCs,
+  memory...) with its own state and its own `can` block, applied on top of
+  the top-level `can` block: identifiers (`request_id`, `response_id`,
+  `rx_address`, `tx_address`, `periodic_response_id`) and any ISO-TP
+  parameter. The bus settings (`interface`, `extended_ids`, `addressing`,
+  `functional_id`, `functional_address`) are only set at the top level;
+  functional requests reach every ECU, and each ECU answers in parallel.
+  Two ECUs can't use the same identifier (or, with extended addressing, the
+  same identifier and address byte).
+  ```yaml
+  can: {interface: vcan0, functional_id: 0x7DF, padding: 0xCC}
+  ecus:
+    - name: "Engine ECU"
+      can: {request_id: 0x7E0, response_id: 0x7E8}
+      services: {tester_present: {}}
+    - name: "Gearbox ECU"
+      can: {request_id: 0x7E1, response_id: 0x7E9, block_size: 8}
+      services: {tester_present: {}}
+  ```
 - `ecu.services`: a service missing from this map is not supported (NRC 0x11);
   use `{}` to enable it with defaults. Every service accepts an `access` block
   and a `response_pending: {count, interval_ms}` block to simulate a slow ECU
@@ -193,4 +214,4 @@ firmware/                   sample firmware and file-transfer root for config.ya
 - ResponseOnEvent: onComparisonOfValues (0x07).
 - RequestFileTransfer: resumeFile (0x06).
 - SecuredDataTransmission: encryption.
-- ISO-TP: mixed addressing; several ECUs (logical addresses) on one bus.
+- ISO-TP: mixed addressing.

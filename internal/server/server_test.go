@@ -214,3 +214,142 @@ func TestCANFD(t *testing.T) {
 }
 
 var _ uds.Client = client{}
+
+// --- Several ECUs on the bus ---
+
+// newTester attaches a tester talking to the ECU at cfg to bus.
+func newTester(t *testing.T, bus *can.MemoryBus, cfg Config) *tester {
+	t.Helper()
+	tc := &tester{node: bus.Node(), msgs: make(chan []byte, 64), frames: make(chan can.Frame, 4096)}
+	tcfg := isotp.Config{Tx: cfg.Physical.Rx, Rx: cfg.Physical.Tx, FD: cfg.Physical.FD}
+	tc.link, _ = isotp.NewLink(tcfg, tc.node, func(m []byte) { tc.msgs <- m })
+	go func() {
+		for {
+			f, err := tc.node.Read()
+			if err != nil {
+				return
+			}
+			select {
+			case tc.frames <- f:
+			default:
+			}
+			if tc.link.Matches(f) {
+				tc.link.HandleFrame(f)
+			}
+		}
+	}()
+	t.Cleanup(func() { tc.node.Close() })
+	return tc
+}
+
+// startMulti serves one ECU per config on a shared bus and returns a tester
+// for each of them.
+func startMulti(t *testing.T, cfgs []Config, ecus []config.ECU) []*tester {
+	t.Helper()
+	bus := can.NewMemoryBus()
+	node := bus.Node()
+	var nodes []Node
+	for i, c := range cfgs {
+		ecu, err := services.New(ecus[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		nodes = append(nodes, Node{Name: ecus[i].Name, Config: c, ECU: ecu})
+	}
+	srv, err := NewMulti(node, nodes...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error)
+	go func() { done <- srv.Serve() }()
+	t.Cleanup(func() {
+		node.Close()
+		if err := <-done; err != nil {
+			t.Errorf("Serve: %v", err)
+		}
+	})
+	var testers []*tester
+	for _, c := range cfgs {
+		testers = append(testers, newTester(t, bus, c))
+	}
+	return testers
+}
+
+func twoECUs() ([]Config, []config.ECU) {
+	engine, gearbox := baseConfig(), baseConfig()
+	gearbox.Physical.Rx.ID, gearbox.Physical.Tx.ID = 0x7E1, 0x7E9
+	e1, e2 := ecuConfig(), ecuConfig()
+	e1.Name, e2.Name = "engine", "gearbox"
+	e2.DIDs = []config.DID{{ID: 0xF190, Data: config.Data{ASCII: "GEARBOX0000000000"}}}
+	e2.Services.RoutineControl = &config.Service{} // fast
+	e2.Routines = e1.Routines
+	return []Config{engine, gearbox}, []config.ECU{e1, e2}
+}
+
+func TestMultiECURoutesByRequestID(t *testing.T) {
+	cfgs, ecus := twoECUs()
+	ts := startMulti(t, cfgs, ecus)
+	engine, gearbox := ts[0], ts[1]
+
+	// Segmented responses come from the addressed ECU only.
+	engine.request(t, []byte{0x22, 0xF1, 0x90}, append([]byte{0x62, 0xF1, 0x90}, vin...))
+	gearbox.request(t, []byte{0x22, 0xF1, 0x90}, append([]byte{0x62, 0xF1, 0x90}, "GEARBOX0000000000"...))
+	engine.expectNone(t)
+
+	// Each ECU has its own session.
+	gearbox.request(t, []byte{0x10, 0x03}, []byte{0x50, 0x03, 0x00, 0x32, 0x01, 0xF4})
+	engine.request(t, []byte{0x22, 0xF1, 0x86}, []byte{0x7F, 0x22, 0x31})
+}
+
+func TestMultiECUFunctionalReachesEveryECU(t *testing.T) {
+	cfgs, ecus := twoECUs()
+	ts := startMulti(t, cfgs, ecus)
+	engine, gearbox := ts[0], ts[1]
+
+	engine.raw(0x02, 0x3E, 0x00)
+	engine.expect(t, []byte{0x7E, 0x00})
+	gearbox.expect(t, []byte{0x7E, 0x00})
+
+	// Both answer with segmented responses at the same time.
+	engine.raw(0x03, 0x22, 0xF1, 0x90)
+	engine.expect(t, append([]byte{0x62, 0xF1, 0x90}, vin...))
+	gearbox.expect(t, append([]byte{0x62, 0xF1, 0x90}, "GEARBOX0000000000"...))
+}
+
+func TestMultiECUSlowECUDoesNotBlockOthers(t *testing.T) {
+	cfgs, ecus := twoECUs()
+	ts := startMulti(t, cfgs, ecus)
+	engine, gearbox := ts[0], ts[1]
+
+	// The engine simulates 2 x 50 ms of response pending.
+	start := time.Now()
+	engine.raw(0x04, 0x31, 0x01, 0x02, 0x03)
+	gearbox.expect(t, []byte{0x71, 0x01, 0x02, 0x03})
+	if d := time.Since(start); d > 40*time.Millisecond {
+		t.Errorf("gearbox answered after %v: it waited for the engine", d)
+	}
+	engine.expect(t, []byte{0x7F, 0x31, 0x78})
+	engine.expect(t, []byte{0x7F, 0x31, 0x78})
+	engine.expect(t, []byte{0x71, 0x01, 0x02, 0x03})
+}
+
+func TestMultiECUExtendedAddressingSameID(t *testing.T) {
+	cfgs, ecus := twoECUs()
+	for i, addr := range []uint8{0x10, 0x12} {
+		rx, tx := addr, uint8(0xF1)
+		cfgs[i] = Config{Physical: isotp.Config{
+			Tx: isotp.Address{ID: 0x610 + uint32(addr&0x0F), ExtAddr: &tx},
+			Rx: isotp.Address{ID: 0x6F1, ExtAddr: &rx},
+		}}
+	}
+	ts := startMulti(t, cfgs, ecus)
+	ts[0].request(t, []byte{0x22, 0xF1, 0x90}, append([]byte{0x62, 0xF1, 0x90}, vin...))
+	ts[1].request(t, []byte{0x22, 0xF1, 0x90}, append([]byte{0x62, 0xF1, 0x90}, "GEARBOX0000000000"...))
+	ts[0].expectNone(t)
+}
+
+func TestNewMultiWithoutECUs(t *testing.T) {
+	if _, err := NewMulti(can.NewMemoryBus().Node()); err == nil {
+		t.Error("expected an error")
+	}
+}
